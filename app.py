@@ -256,9 +256,7 @@ def init_payment():
     amount, days = data.get("amount", 99), data.get("days", 30)
     tx_ref = f"D2AI-{request.phone}-{int(datetime.utcnow().timestamp())}"
     headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}", "Content-Type": "application/json"}
-    
     chapa_phone = clean_phone(request.phone)
-    
     payload = {
         "amount": str(amount), "currency": "ETB", "email": "hiabhiyu@gmail.com", 
         "first_name": "User", "last_name": "AI", "phone_number": chapa_phone, "tx_ref": tx_ref,
@@ -308,7 +306,7 @@ def chapa_webhook():
                 save_payments()
     return jsonify({"status": "ok"}), 200
 
-# --- ADMIN PANEL HTML (Kept exactly as you had it) ---
+# --- ADMIN PANEL HTML ---
 ADMIN_HTML = """
 <!DOCTYPE html>
 <html>
