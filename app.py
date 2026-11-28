@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import requests
 import threading
+import re
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, request, jsonify, render_template_string
@@ -52,19 +53,26 @@ DEFAULT_SETTINGS = {
     "chapa_test_mode": False
 }
 
-TELEGRAM_LOOP = None
-TELEGRAM_READY = threading.Event()
-
 def run_async(coro):
-    if TELEGRAM_LOOP is None or not TELEGRAM_READY.is_set():
-        coro.close()
-        raise RuntimeError("Telegram client is not ready")
-
-    future = asyncio.run_coroutine_threadsafe(coro, TELEGRAM_LOOP)
-    return future.result(timeout=30)
+    try:
+        loop = asyncio.get_running_loop()
+        return asyncio.run_coroutine_threadsafe(coro, loop).result()
+    except RuntimeError:
+        new_loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(new_loop)
+        try: return new_loop.run_until_complete(coro)
+        finally: new_loop.close()
 
 def hash_password(pw): return hashlib.sha256(pw.encode()).hexdigest()
 def make_token(): return secrets.token_urlsafe(48)
+
+def clean_phone(phone):
+    digits = re.sub(r'\D', '', phone)
+    if len(digits) == 12 and digits.startswith('251'):
+        return '0' + digits[3:]
+    elif len(digits) == 10 and (digits.startswith('09') or digits.startswith('07')):
+        return digits
+    return "0911111111" 
 
 def save_to_tg(marker, data, msg_id_holder):
     global USERS_MSG_ID, PAYMENTS_MSG_ID, SETTINGS_MSG_ID, CODES_MSG_ID, REWARDS_MSG_ID, TICKETS_MSG_ID
@@ -154,16 +162,8 @@ def submit_ticket():
     data = request.get_json() or {}
     message = data.get("message", "").strip()
     if not message: return jsonify({"error": "Message cannot be empty"}), 400
-    
     ticket_id = f"TKT-{secrets.token_hex(3).upper()}"
-    TICKETS[ticket_id] = {
-        "id": ticket_id,
-        "phone": request.phone,
-        "message": message,
-        "reply": None,
-        "status": "pending",
-        "date": datetime.utcnow().isoformat()
-    }
+    TICKETS[ticket_id] = {"id": ticket_id, "phone": request.phone, "message": message, "reply": None, "status": "pending", "date": datetime.utcnow().isoformat()}
     save_tickets()
     return jsonify({"message": "Message sent successfully! Admin will reply soon."})
 
@@ -171,6 +171,7 @@ def submit_ticket():
 @require_auth
 def get_user_tickets():
     user_tickets = [t for t in TICKETS.values() if t["phone"] == request.phone]
+    user_tickets.sort(key=lambda x: x['date'], reverse=True)
     return jsonify(user_tickets)
 
 @app.route("/auth/register", methods=["POST"])
@@ -181,7 +182,6 @@ def register():
     if phone in USERS: return jsonify({"error": "phone registered"}), 409
     for u_phone, u_data in USERS.items():
         if u_data.get("device_id") == device_id: return jsonify({"error": "device already linked"}), 403
-
     trial_days = SETTINGS.get("default_trial_days", 14)
     USERS[phone] = {
         "phone": phone, "password_hash": hash_password(password), "name": name,
@@ -225,8 +225,7 @@ def subscription_status():
 @require_auth
 def redeem_code():
     code = (request.get_json() or {}).get("code", "").strip().upper()
-    if code not in CODES or CODES[code].get("used"):
-        return jsonify({"error": "Invalid or used code"}), 400
+    if code not in CODES or CODES[code].get("used"): return jsonify({"error": "Invalid or used code"}), 400
     days = CODES[code]["days"]
     pay = request.user.setdefault("payment", {})
     base = datetime.utcnow()
@@ -250,212 +249,66 @@ def submit_reward():
     save_rewards()
     return jsonify({"message": "Reward submitted! Admin will review it shortly."})
 
-
-def activate_payment(tx_ref, verified_data):
-    payment = PAYMENTS.get(tx_ref)
-    if not payment or payment.get("status") == "completed":
-        return False
-
-    data = verified_data.get("data") or {}
-    status = str(data.get("status", "")).lower()
-    returned_ref = data.get("tx_ref") or data.get("trx_ref") or tx_ref
-    currency = str(data.get("currency", "ETB")).upper()
-
-    try:
-        paid_amount = float(data.get("amount"))
-        expected_amount = float(payment["amount"])
-    except (TypeError, ValueError, KeyError):
-        return False
-
-    if status not in ("success", "successful"):
-        return False
-    if returned_ref != tx_ref or currency != "ETB" or paid_amount != expected_amount:
-        return False
-
-    user = USERS.get(payment["phone"])
-    if not user:
-        return False
-
-    pay = user.setdefault("payment", {})
-    now = datetime.utcnow()
-    base = now
-    if pay.get("until"):
-        try:
-            previous = datetime.fromisoformat(pay["until"])
-            if previous > base:
-                base = previous
-        except (TypeError, ValueError):
-            pass
-
-    pay.update({
-        "mode": "paid",
-        "status": "active",
-        "until": (base + timedelta(days=int(payment["days"]))).isoformat()
-    })
-    payment["status"] = "completed"
-    payment["completed_date"] = now.isoformat()
-    payment["verified"] = True
-    save_users()
-    save_payments()
-    return True
-
-
-def chapa_verify(tx_ref):
-    if not CHAPA_SECRET_KEY:
-        raise RuntimeError("CHAPA_SECRET_KEY is not configured")
-    response = requests.get(
-        f"https://api.chapa.co/v1/transaction/verify/{tx_ref}",
-        headers={"Authorization": f"Bearer {CHAPA_SECRET_KEY}"},
-        timeout=20
-    )
-    result = response.json()
-    if response.status_code != 200:
-        raise RuntimeError("Chapa verification request failed")
-    return result
-
-
-def verify_and_activate(tx_ref):
-    payment = PAYMENTS.get(tx_ref)
-    if not payment:
-        return False, "Payment reference not found"
-    if payment.get("status") == "completed":
-        return True, "Payment already confirmed"
-    result = chapa_verify(tx_ref)
-    if activate_payment(tx_ref, result):
-        return True, "Payment confirmed"
-    return False, "Payment is not confirmed yet"
-
-
 @app.route("/api/payment/initialize", methods=["POST"])
 @require_auth
 def init_payment():
-    if not CHAPA_SECRET_KEY:
-        return jsonify({"error": "Payment service is not configured"}), 503
-
-    data = request.get_json(silent=True) or {}
-    try:
-        amount, days = int(data.get("amount", 99)), int(data.get("days", 30))
-    except (TypeError, ValueError):
-        return jsonify({"error": "Invalid package"}), 400
-
-    packages = {99: 30, 499: 180, 899: 365}
-    if packages.get(amount) != days:
-        return jsonify({"error": "Invalid package selection"}), 400
-
-    tx_ref = f"D2AI-{secrets.token_hex(12)}"
-    base_url = request.host_url.rstrip("/")
+    data = request.get_json() or {}
+    amount, days = data.get("amount", 99), data.get("days", 30)
+    tx_ref = f"D2AI-{request.phone}-{int(datetime.utcnow().timestamp())}"
+    headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}", "Content-Type": "application/json"}
+    
+    chapa_phone = clean_phone(request.phone)
+    
     payload = {
-        "amount": str(amount),
-        "currency": "ETB",
-        "email": os.environ.get("PAYMENT_EMAIL", "payments@example.com"),
-        "first_name": "D2AI",
-        "last_name": "User",
-        "tx_ref": tx_ref,
-        "callback_url": f"{base_url}/api/payment/callback",
-        "return_url": f"{base_url}/payment/return?tx_ref={tx_ref}",
+        "amount": str(amount), "currency": "ETB", "email": "hiabhiyu@gmail.com", 
+        "first_name": "User", "last_name": "AI", "phone_number": chapa_phone, "tx_ref": tx_ref,
+        "callback_url": "https://final-k4m9.onrender.com/api/payment/webhook",
+        "return_url": "https://final-k4m9.onrender.com/api/subscription/status",
         "customization": {"title": "D2 AI Premium", "description": f"{days} Days"}
     }
-
     try:
-        response = requests.post(
-            "https://api.chapa.co/v1/transaction/initialize",
-            json=payload,
-            headers={"Authorization": f"Bearer {CHAPA_SECRET_KEY}",
-                     "Content-Type": "application/json"},
-            timeout=25
-        )
-        result = response.json()
-        if response.status_code == 200 and result.get("status") == "success":
-            checkout_url = (result.get("data") or {}).get("checkout_url")
-            if not checkout_url or not checkout_url.startswith("https://"):
-                return jsonify({"error": "Invalid checkout URL from payment provider"}), 502
-
-            PAYMENTS[tx_ref] = {
-                "phone": request.phone, "amount": amount, "days": days,
-                "status": "pending", "date": datetime.utcnow().isoformat()
-            }
+        res = requests.post("https://api.chapa.co/v1/transaction/initialize", json=payload, headers=headers)
+        res_data = res.json()
+        if res_data.get("status") == "success":
+            PAYMENTS[tx_ref] = {"phone": request.phone, "amount": amount, "days": days, "status": "pending", "date": datetime.utcnow().isoformat()}
             save_payments()
-            return jsonify({"checkout_url": checkout_url, "tx_ref": tx_ref}), 200
-
-        return jsonify({"error": result.get("message", "Chapa initialization failed")}), 502
-    except requests.RequestException:
-        app.logger.exception("Chapa initialization network error")
-        return jsonify({"error": "Could not connect to payment provider"}), 502
-    except Exception:
-        app.logger.exception("Payment initialization error")
-        return jsonify({"error": "Payment initialization failed"}), 500
-
-
-@app.route("/api/payment/verify/<tx_ref>", methods=["GET"])
-@require_auth
-def payment_verify_route(tx_ref):
-    payment = PAYMENTS.get(tx_ref)
-    if not payment or payment.get("phone") != request.phone:
-        return jsonify({"error": "Payment reference not found"}), 404
-    try:
-        verified, message = verify_and_activate(tx_ref)
-        return jsonify({
-            "verified": verified,
-            "message": message,
-            "subscription": request.user.get("payment", {})
-        }), 200
-    except Exception:
-        app.logger.exception("Payment verification error")
-        return jsonify({"verified": False, "message": "Could not verify payment yet"}), 502
-
-
-@app.route("/api/payment/callback", methods=["GET"])
-def chapa_callback():
-    tx_ref = request.args.get("trx_ref") or request.args.get("tx_ref")
-    if tx_ref and tx_ref in PAYMENTS:
-        try:
-            verify_and_activate(tx_ref)
-        except Exception:
-            app.logger.exception("Chapa callback verification error")
-    return jsonify({"received": True}), 200
-
-
-@app.route("/payment/return", methods=["GET"])
-def payment_return():
-    return """
-    <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>D² AI Payment</title><style>
-    body{margin:0;background:#0b1120;color:white;font:17px system-ui;display:grid;min-height:100vh;place-items:center}
-    main{max-width:420px;padding:28px;text-align:center}
-    </style></head><body><main>
-    <h2>Payment return received</h2>
-    <p>Return to D² AI. The app will check your payment with the server.</p>
-    <p>You can safely close this page.</p>
-    </main></body></html>
-    """
-
+            return jsonify({"checkout_url": res_data["data"]["checkout_url"]})
+        error_msg = str(res_data.get("message", "Failed to initialize payment"))
+        print(f"❌ Chapa Init Error: {error_msg}")
+        return jsonify({"error": error_msg}), 400
+    except Exception as e: 
+        print(f"❌ Network Error: {str(e)}")
+        return jsonify({"error": "Network error connecting to Chapa"}), 500
 
 @app.route("/api/payment/webhook", methods=["POST"])
 def chapa_webhook():
-    if not CHAPA_WEBHOOK_SECRET:
-        return jsonify({"error": "Webhook secret is not configured"}), 503
-
-    raw_body = request.get_data(cache=True)
-    received = request.headers.get("x-chapa-signature", "")
-    expected = hmac.new(
-        CHAPA_WEBHOOK_SECRET.encode("utf-8"), raw_body, hashlib.sha256
-    ).hexdigest()
-
-    if not received or not hmac.compare_digest(expected, received):
-        return jsonify({"error": "Invalid signature"}), 401
-
-    event = request.get_json(silent=True) or {}
-    tx_ref = (event.get("tx_ref") or event.get("trx_ref")
-              or event.get("merchant_reference"))
-    if tx_ref and tx_ref in PAYMENTS:
-        try:
-            verify_and_activate(tx_ref)
-        except Exception:
-            app.logger.exception("Webhook verification failed")
+    signature = request.headers.get("x-chapa-signature")
+    if not signature: return jsonify({"error": "No signature"}), 400
+    expected_hash = hmac.new(CHAPA_WEBHOOK_SECRET.encode('utf-8'), request.data, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_hash, signature): return jsonify({"error": "Invalid signature"}), 401
+    data = request.get_json()
+    if data.get("status") == "success":
+        tx_ref = data.get("tx_ref")
+        payment_info = PAYMENTS.get(tx_ref)
+        if payment_info and payment_info.get("status") == "pending":
+            phone, days = payment_info["phone"], payment_info["days"]
+            user = USERS.get(phone)
+            if user:
+                pay = user.setdefault("payment", {})
+                base = datetime.utcnow()
+                if pay.get("until"):
+                    try:
+                        prev = datetime.fromisoformat(pay["until"])
+                        if prev > base: base = prev
+                    except: pass
+                pay.update({"mode": "paid", "status": "active", "until": (base + timedelta(days=days)).isoformat()})
+                PAYMENTS[tx_ref]["status"] = "completed"
+                PAYMENTS[tx_ref]["completed_date"] = datetime.utcnow().isoformat()
+                save_users()
+                save_payments()
     return jsonify({"status": "ok"}), 200
 
-
-# --- ADMIN PANEL HTML ---
+# --- ADMIN PANEL HTML (Kept exactly as you had it) ---
 ADMIN_HTML = """
 <!DOCTYPE html>
 <html>
@@ -807,39 +660,20 @@ def admin_toggle_ban(phone):
     return jsonify({"ok": True})
 
 def start_telegram_client():
-    global TELEGRAM_LOOP
     try:
         print("Starting Telegram Client...")
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
-        TELEGRAM_LOOP = loop
         loop.run_until_complete(client.start())
-        TELEGRAM_READY.set()
-        print("Telegram client ready.")
+        print("Loading databases...")
+        load_users(); load_payments(); load_settings(); load_codes(); load_rewards(); load_tickets()
+        print("✅ Databases loaded successfully.")
         loop.run_forever()
-    except Exception:
-        app.logger.exception("Telegram client startup failed")
-
+    except Exception as e:
+        print(f"❌ Startup error: {e}")
 
 if __name__ == "__main__":
-    telegram_thread = threading.Thread(target=start_telegram_client, daemon=True)
-    telegram_thread.start()
-
-    if not TELEGRAM_READY.wait(timeout=45):
-        raise RuntimeError(
-            "Telegram client failed to start. Check API_ID, API_HASH, TG_SESSION and TG_CHANNEL."
-        )
-
-    print("Loading databases from Telegram...")
-    load_users()
-    load_payments()
-    load_settings()
-    load_codes()
-    load_rewards()
-    load_tickets()
-    print("Databases loaded.")
-
+    threading.Thread(target=start_telegram_client, daemon=True).start()
     port = int(os.environ.get("PORT", 5000))
     print(f"Starting Flask on port {port}...")
-    app.run(host="0.0.0.0", port=port, threaded=True)
-
+    app.run(host="0.0.0.0", port=port)
