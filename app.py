@@ -59,7 +59,9 @@ def run_async(coro):
     if TELEGRAM_LOOP is None or not TELEGRAM_READY.is_set():
         coro.close()
         raise RuntimeError("Telegram client is not ready")
-    return asyncio.run_coroutine_threadsafe(coro, TELEGRAM_LOOP).result(timeout=30)
+
+    future = asyncio.run_coroutine_threadsafe(coro, TELEGRAM_LOOP)
+    return future.result(timeout=30)
 
 def hash_password(pw): return hashlib.sha256(pw.encode()).hexdigest()
 def make_token(): return secrets.token_urlsafe(48)
