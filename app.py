@@ -66,13 +66,14 @@ def run_async(coro):
 def hash_password(pw): return hashlib.sha256(pw.encode()).hexdigest()
 def make_token(): return secrets.token_urlsafe(48)
 
+# UPDATED: Removed the fallback number. Returns exactly what was cleaned.
 def clean_phone(phone):
     digits = re.sub(r'\D', '', phone)
     if len(digits) == 12 and digits.startswith('251'):
         return '0' + digits[3:]
     elif len(digits) == 10 and (digits.startswith('09') or digits.startswith('07')):
         return digits
-    return "0911111111" 
+    return digits # Return as-is if it doesn't match standard formats
 
 def save_to_tg(marker, data, msg_id_holder):
     global USERS_MSG_ID, PAYMENTS_MSG_ID, SETTINGS_MSG_ID, CODES_MSG_ID, REWARDS_MSG_ID, TICKETS_MSG_ID
@@ -256,7 +257,9 @@ def init_payment():
     amount, days = data.get("amount", 99), data.get("days", 30)
     tx_ref = f"D2AI-{request.phone}-{int(datetime.utcnow().timestamp())}"
     headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}", "Content-Type": "application/json"}
+    
     chapa_phone = clean_phone(request.phone)
+    
     payload = {
         "amount": str(amount), "currency": "ETB", "email": "hiabhiyu@gmail.com", 
         "first_name": "User", "last_name": "AI", "phone_number": chapa_phone, "tx_ref": tx_ref,
