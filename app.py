@@ -672,6 +672,41 @@ def start_telegram_client():
         loop.run_forever()
     except Exception as e:
         print(f"❌ Startup error: {e}")
+        @app.route("/privacy")
+def privacy_policy():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <title>D² AI - Privacy Policy</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>
+      body { font-family: system-ui, sans-serif; line-height: 1.6; padding: 20px; max-width: 800px; margin: auto; background: #09090B; color: #E2E8F0; }
+      h1, h2 { color: #3B82F6; }
+      a { color: #3B82F6; }
+    </style>
+    </head>
+    <body>
+      <h1>Privacy Policy for D² AI</h1>
+      <p>Last updated: 2026</p>
+      
+      <h2>1. Information We Collect</h2>
+      <p>We collect your <b>Phone Number</b>, <b>Full Name</b> (if provided), and <b>Device ID</b>. This information is required to create your account, manage your subscription, and ensure account security (device locking).</p>
+      
+      <h2>2. How We Use Your Information</h2>
+      <p>Your Phone Number is used for authentication. Your Device ID is used to ensure one account per device. We do not sell, trade, or share your personal information with third parties.</p>
+      
+      <h2>3. Data Storage</h2>
+      <p>Your data is securely stored on our servers. The AI model runs entirely on your device, and your AI chat history is saved locally on your phone, not on our servers.</p>
+      
+      <h2>4. Account Deletion</h2>
+      <p>You can request account deletion at any time by contacting us on Telegram. Your data will be permanently removed from our servers.</p>
+      
+      <h2>5. Contact Us</h2>
+      <p>If you have questions, contact us on Telegram: <a href="https://t.me/D_squre_Ai">https://t.me/D_squre_Ai</a></p>
+    </body>
+    </html>
+    """
 
 if __name__ == "__main__":
     threading.Thread(target=start_telegram_client, daemon=True).start()
