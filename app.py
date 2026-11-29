@@ -672,7 +672,8 @@ def start_telegram_client():
         loop.run_forever()
     except Exception as e:
         print(f"❌ Startup error: {e}")
-        @app.route("/privacy")
+
+@app.route("/privacy")
 def privacy_policy():
     return """
     <!DOCTYPE html>
