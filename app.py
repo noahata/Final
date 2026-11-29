@@ -205,23 +205,83 @@ def login():
     SESSIONS[token] = {"phone": phone}
     return jsonify({"token": token})
 
+
 @app.route("/api/subscription/status")
 @require_auth
 def subscription_status():
-    pay = request.user.get("payment", {})
+    pay = request.user.setdefault("payment", {})
     mode = pay.get("mode", "free")
-    if mode == "free": state = {"status": "free", "locked": False, "days_left": None}
+
+    if mode == "free":
+        trial_until_str = pay.get("trial_until")
+
+        # Start the trial only once
+        if not trial_until_str:
+            trial_until = datetime.utcnow() + timedelta(days=14)
+            pay["trial_until"] = trial_until.isoformat()
+            save_users()
+        else:
+            try:
+                trial_until = datetime.fromisoformat(trial_until_str)
+            except Exception:
+                trial_until = datetime.utcnow()
+
+        now = datetime.utcnow()
+
+        if trial_until <= now:
+            state = {
+                "status": "expired",
+                "locked": True,
+                "days_left": 0
+            }
+        else:
+            seconds_left = (trial_until - now).total_seconds()
+            days_left = max(1, int((seconds_left + 86399) // 86400))
+
+            state = {
+                "status": "trial",
+                "locked": False,
+                "days_left": days_left
+            }
+
     else:
         until_str = pay.get("until")
-        if not until_str: state = {"status": "none", "locked": True, "days_left": 0}
-        else:
-            try: until = datetime.fromisoformat(until_str)
-            except Exception: until = datetime.utcnow()
-            now = datetime.utcnow()
-            if until < now: state = {"status": "expired", "locked": True, "days_left": 0, "until": until_str}
-            else: state = {"status": pay.get("status", "active"), "locked": False, "days_left": (until - now).days, "until": until_str}
-    return jsonify({"subscription": state, "recovery_code": request.user.get("recovery_code", "N/A"), "name": request.user.get("name", "")})
 
+        if not until_str:
+            state = {
+                "status": "none",
+                "locked": True,
+                "days_left": 0
+            }
+        else:
+            try:
+                until = datetime.fromisoformat(until_str)
+            except Exception:
+                until = datetime.utcnow()
+
+            now = datetime.utcnow()
+
+            if until <= now:
+                state = {
+                    "status": "expired",
+                    "locked": True,
+                    "days_left": 0
+                }
+            else:
+                seconds_left = (until - now).total_seconds()
+                days_left = max(1, int((seconds_left + 86399) // 86400))
+
+                state = {
+                    "status": pay.get("status", "active"),
+                    "locked": False,
+                    "days_left": days_left
+                }
+
+    return jsonify({
+        "subscription": state,
+        "recovery_code": request.user.get("recovery_code", "N/A")
+    })
+            
 @app.route("/api/subscription/redeem", methods=["POST"])
 @require_auth
 def redeem_code():
