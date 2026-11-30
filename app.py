@@ -6,7 +6,6 @@ import asyncio
 import hmac
 import requests
 import threading
-import re
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, request, jsonify, render_template_string
@@ -53,6 +52,7 @@ DEFAULT_SETTINGS = {
     "chapa_test_mode": False
 }
 
+# --- ASYNC HELPER (CRITICAL: Prevents crashes when calling async from sync routes) ---
 def run_async(coro):
     try:
         loop = asyncio.get_running_loop()
@@ -65,15 +65,6 @@ def run_async(coro):
 
 def hash_password(pw): return hashlib.sha256(pw.encode()).hexdigest()
 def make_token(): return secrets.token_urlsafe(48)
-
-# UPDATED: Removed the fallback number. Returns exactly what was cleaned.
-def clean_phone(phone):
-    digits = re.sub(r'\D', '', phone)
-    if len(digits) == 12 and digits.startswith('251'):
-        return '0' + digits[3:]
-    elif len(digits) == 10 and (digits.startswith('09') or digits.startswith('07')):
-        return digits
-    return digits # Return as-is if it doesn't match standard formats
 
 def save_to_tg(marker, data, msg_id_holder):
     global USERS_MSG_ID, PAYMENTS_MSG_ID, SETTINGS_MSG_ID, CODES_MSG_ID, REWARDS_MSG_ID, TICKETS_MSG_ID
@@ -157,6 +148,44 @@ def require_admin(f):
         return f(*args, **kwargs)
     return wrapper
 
+# --- PRIVACY POLICY ---
+@app.route("/privacy")
+def privacy_policy():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <title>D² AI - Privacy Policy</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>
+      body { font-family: system-ui, sans-serif; line-height: 1.6; padding: 20px; max-width: 800px; margin: auto; background: #09090B; color: #E2E8F0; }
+      h1, h2 { color: #3B82F6; }
+      a { color: #3B82F6; }
+    </style>
+    </head>
+    <body>
+      <h1>Privacy Policy for D² AI</h1>
+      <p>Last updated: 2026</p>
+      
+      <h2>1. Information We Collect</h2>
+      <p>We collect your <b>Phone Number</b>, <b>Full Name</b> (if provided), and <b>Device ID</b>. This information is required to create your account, manage your subscription, and ensure account security (device locking).</p>
+      
+      <h2>2. How We Use Your Information</h2>
+      <p>Your Phone Number is used for authentication. Your Device ID is used to ensure one account per device. We do not sell, trade, or share your personal information with third parties.</p>
+      
+      <h2>3. Data Storage</h2>
+      <p>Your data is securely stored on our servers. The AI model runs entirely on your device, and your AI chat history is saved locally on your phone, not on our servers.</p>
+      
+      <h2>4. Account Deletion</h2>
+      <p>You can request account deletion at any time by contacting us on Telegram. Your data will be permanently removed from our servers.</p>
+      
+      <h2>5. Contact Us</h2>
+      <p>If you have questions, contact us on Telegram: <a href="https://t.me/D_squre_Ai">https://t.me/D_squre_Ai</a></p>
+    </body>
+    </html>
+    """
+
+# --- API ROUTES ---
 @app.route("/api/support/submit", methods=["POST"])
 @require_auth
 def submit_ticket():
@@ -205,83 +234,23 @@ def login():
     SESSIONS[token] = {"phone": phone}
     return jsonify({"token": token})
 
-
 @app.route("/api/subscription/status")
 @require_auth
 def subscription_status():
-    pay = request.user.setdefault("payment", {})
+    pay = request.user.get("payment", {})
     mode = pay.get("mode", "free")
-
-    if mode == "free":
-        trial_until_str = pay.get("trial_until")
-
-        # Start the trial only once
-        if not trial_until_str:
-            trial_until = datetime.utcnow() + timedelta(days=14)
-            pay["trial_until"] = trial_until.isoformat()
-            save_users()
-        else:
-            try:
-                trial_until = datetime.fromisoformat(trial_until_str)
-            except Exception:
-                trial_until = datetime.utcnow()
-
-        now = datetime.utcnow()
-
-        if trial_until <= now:
-            state = {
-                "status": "expired",
-                "locked": True,
-                "days_left": 0
-            }
-        else:
-            seconds_left = (trial_until - now).total_seconds()
-            days_left = max(1, int((seconds_left + 86399) // 86400))
-
-            state = {
-                "status": "trial",
-                "locked": False,
-                "days_left": days_left
-            }
-
+    if mode == "free": state = {"status": "free", "locked": False, "days_left": None}
     else:
         until_str = pay.get("until")
-
-        if not until_str:
-            state = {
-                "status": "none",
-                "locked": True,
-                "days_left": 0
-            }
+        if not until_str: state = {"status": "none", "locked": True, "days_left": 0}
         else:
-            try:
-                until = datetime.fromisoformat(until_str)
-            except Exception:
-                until = datetime.utcnow()
-
+            try: until = datetime.fromisoformat(until_str)
+            except Exception: until = datetime.utcnow()
             now = datetime.utcnow()
+            if until < now: state = {"status": "expired", "locked": True, "days_left": 0, "until": until_str}
+            else: state = {"status": pay.get("status", "active"), "locked": False, "days_left": (until - now).days, "until": until_str}
+    return jsonify({"subscription": state, "recovery_code": request.user.get("recovery_code", "N/A"), "name": request.user.get("name", "")})
 
-            if until <= now:
-                state = {
-                    "status": "expired",
-                    "locked": True,
-                    "days_left": 0
-                }
-            else:
-                seconds_left = (until - now).total_seconds()
-                days_left = max(1, int((seconds_left + 86399) // 86400))
-
-                state = {
-                    "status": pay.get("status", "active"),
-                    "locked": False,
-                    "days_left": days_left
-                }
-
-    return jsonify({
-        "subscription": state,
-        "recovery_code": request.user.get("recovery_code", "N/A")
-    })
-            
 @app.route("/api/subscription/redeem", methods=["POST"])
 @require_auth
 def redeem_code():
@@ -318,7 +287,9 @@ def init_payment():
     tx_ref = f"D2AI-{request.phone}-{int(datetime.utcnow().timestamp())}"
     headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}", "Content-Type": "application/json"}
     
-    chapa_phone = clean_phone(request.phone)
+    # Clean phone number (removes non-digits, assumes 09...)
+    phone_digits = ''.join(filter(str.isdigit, request.phone))
+    chapa_phone = phone_digits[-9:] if len(phone_digits) > 9 else phone_digits 
     
     payload = {
         "amount": str(amount), "currency": "ETB", "email": "hiabhiyu@gmail.com", 
@@ -369,7 +340,7 @@ def chapa_webhook():
                 save_payments()
     return jsonify({"status": "ok"}), 200
 
-# --- ADMIN PANEL HTML ---
+# --- ADMIN PANEL ---
 ADMIN_HTML = """
 <!DOCTYPE html>
 <html>
@@ -732,42 +703,6 @@ def start_telegram_client():
         loop.run_forever()
     except Exception as e:
         print(f"❌ Startup error: {e}")
-
-@app.route("/privacy")
-def privacy_policy():
-    return """
-    <!DOCTYPE html>
-    <html>
-    <head>
-    <title>D² AI - Privacy Policy</title>
-    <meta name="viewport" content="width=device-width,initial-scale=1">
-    <style>
-      body { font-family: system-ui, sans-serif; line-height: 1.6; padding: 20px; max-width: 800px; margin: auto; background: #09090B; color: #E2E8F0; }
-      h1, h2 { color: #3B82F6; }
-      a { color: #3B82F6; }
-    </style>
-    </head>
-    <body>
-      <h1>Privacy Policy for D² AI</h1>
-      <p>Last updated: 2026</p>
-      
-      <h2>1. Information We Collect</h2>
-      <p>We collect your <b>Phone Number</b>, <b>Full Name</b> (if provided), and <b>Device ID</b>. This information is required to create your account, manage your subscription, and ensure account security (device locking).</p>
-      
-      <h2>2. How We Use Your Information</h2>
-      <p>Your Phone Number is used for authentication. Your Device ID is used to ensure one account per device. We do not sell, trade, or share your personal information with third parties.</p>
-      
-      <h2>3. Data Storage</h2>
-      <p>Your data is securely stored on our servers. The AI model runs entirely on your device, and your AI chat history is saved locally on your phone, not on our servers.</p>
-      
-      <h2>4. Account Deletion</h2>
-      <p>You can request account deletion at any time by contacting us on Telegram. Your data will be permanently removed from our servers.</p>
-      
-      <h2>5. Contact Us</h2>
-      <p>If you have questions, contact us on Telegram: <a href="https://t.me/D_squre_Ai">https://t.me/D_squre_Ai</a></p>
-    </body>
-    </html>
-    """
 
 if __name__ == "__main__":
     threading.Thread(target=start_telegram_client, daemon=True).start()
