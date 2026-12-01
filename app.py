@@ -239,16 +239,30 @@ def login():
 def subscription_status():
     pay = request.user.get("payment", {})
     mode = pay.get("mode", "free")
-    if mode == "free": state = {"status": "free", "locked": False, "days_left": None}
-    else:
-        until_str = pay.get("until")
-        if not until_str: state = {"status": "none", "locked": True, "days_left": 0}
-        else:
-            try: until = datetime.fromisoformat(until_str)
-            except Exception: until = datetime.utcnow()
+    
+    # Check if user is paid or trial and has days left
+    until_str = pay.get("until")
+    is_valid = False
+    days_left = 0
+    until_date = None
+    
+    if until_str:
+        try:
+            until = datetime.fromisoformat(until_str)
             now = datetime.utcnow()
-            if until < now: state = {"status": "expired", "locked": True, "days_left": 0, "until": until_str}
-            else: state = {"status": pay.get("status", "active"), "locked": False, "days_left": (until - now).days, "until": until_str}
+            if until > now:
+                is_valid = True
+                days_left = (until - now).days
+                until_date = until_str
+        except: pass
+    
+    if mode == "paid" and is_valid:
+        state = {"status": "paid", "locked": False, "days_left": days_left, "until": until_date}
+    elif mode == "trial" and is_valid:
+        state = {"status": "trial", "locked": False, "days_left": days_left, "until": until_date}
+    else:
+        state = {"status": "expired", "locked": True, "days_left": 0, "until": until_date}
+        
     return jsonify({"subscription": state, "recovery_code": request.user.get("recovery_code", "N/A"), "name": request.user.get("name", "")})
 
 @app.route("/api/subscription/redeem", methods=["POST"])
