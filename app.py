@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import requests
 import threading
+import re
 from datetime import datetime, timedelta
 from functools import wraps
 from flask import Flask, request, jsonify, render_template_string
@@ -52,7 +53,8 @@ DEFAULT_SETTINGS = {
     "chapa_test_mode": False
 }
 
-# --- ASYNC HELPER (CRITICAL: Prevents crashes when calling async from sync routes) ---
+# --- CRITICAL FIX: ASYNC HELPER ---
+# This prevents the "Event loop is closed" crash and ensures data saves to Telegram.
 def run_async(coro):
     try:
         loop = asyncio.get_running_loop()
@@ -65,6 +67,14 @@ def run_async(coro):
 
 def hash_password(pw): return hashlib.sha256(pw.encode()).hexdigest()
 def make_token(): return secrets.token_urlsafe(48)
+
+def clean_phone(phone):
+    digits = re.sub(r'\D', '', phone)
+    if len(digits) == 12 and digits.startswith('251'):
+        return '0' + digits[3:]
+    elif len(digits) == 10 and (digits.startswith('09') or digits.startswith('07')):
+        return digits
+    return digits 
 
 def save_to_tg(marker, data, msg_id_holder):
     global USERS_MSG_ID, PAYMENTS_MSG_ID, SETTINGS_MSG_ID, CODES_MSG_ID, REWARDS_MSG_ID, TICKETS_MSG_ID
@@ -240,7 +250,6 @@ def subscription_status():
     pay = request.user.get("payment", {})
     mode = pay.get("mode", "free")
     
-    # Check if user is paid or trial and has days left
     until_str = pay.get("until")
     is_valid = False
     days_left = 0
@@ -301,7 +310,6 @@ def init_payment():
     tx_ref = f"D2AI-{request.phone}-{int(datetime.utcnow().timestamp())}"
     headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}", "Content-Type": "application/json"}
     
-    # Clean phone number (removes non-digits, assumes 09...)
     phone_digits = ''.join(filter(str.isdigit, request.phone))
     chapa_phone = phone_digits[-9:] if len(phone_digits) > 9 else phone_digits 
     
@@ -705,6 +713,8 @@ def admin_toggle_ban(phone):
     save_users()
     return jsonify({"ok": True})
 
+# --- CRITICAL FIX: BLOCKING STARTUP ---
+# This ensures databases are loaded before Flask starts, so users are not forgotten.
 def start_telegram_client():
     try:
         print("Starting Telegram Client...")
