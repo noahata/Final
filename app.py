@@ -715,21 +715,19 @@ def admin_toggle_ban(phone):
 
 # --- CRITICAL FIX: BLOCKING STARTUP ---
 # This ensures databases are loaded before Flask starts, so users are not forgotten.
-def start_telegram_client():
-    try:
-        print("Starting Telegram Client...")
-        loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(loop)
-        loop.run_until_complete(client.start())
-        print("Loading databases...")
-        load_users(); load_payments(); load_settings(); load_codes(); load_rewards(); load_tickets()
-        print("✅ Databases loaded successfully.")
-        loop.run_forever()
-    except Exception as e:
-        print(f"❌ Startup error: {e}")
+import asyncio
 
-if __name__ == "__main__":
-    threading.Thread(target=start_telegram_client, daemon=True).start()
+async def main():
+    print("Starting Telegram Client...")
+    await client.start()
+    print("Telegram connected. Loading databases...")
+    load_users(); load_payments(); load_settings(); load_codes(); load_rewards(); load_tickets()
+    print("✅ Databases loaded successfully.")
+    
+    # Start Flask after DB is ready
     port = int(os.environ.get("PORT", 5000))
     print(f"Starting Flask on port {port}...")
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+
+if __name__ == "__main__":
+    asyncio.run(main())
