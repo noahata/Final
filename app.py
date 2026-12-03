@@ -53,9 +53,8 @@ DEFAULT_SETTINGS = {
     "chapa_test_mode": False
 }
 
-# --- CRITICAL FIX: ASYNC HELPER ---
-# This prevents the "Event loop is closed" crash and ensures data saves to Telegram.
 def run_async(coro):
+    """Safely run async code from sync Flask routes."""
     try:
         loop = asyncio.get_running_loop()
         return asyncio.run_coroutine_threadsafe(coro, loop).result()
@@ -158,7 +157,6 @@ def require_admin(f):
         return f(*args, **kwargs)
     return wrapper
 
-# --- PRIVACY POLICY ---
 @app.route("/privacy")
 def privacy_policy():
     return """
@@ -195,7 +193,6 @@ def privacy_policy():
     </html>
     """
 
-# --- API ROUTES ---
 @app.route("/api/support/submit", methods=["POST"])
 @require_auth
 def submit_ticket():
@@ -713,30 +710,25 @@ def admin_toggle_ban(phone):
     save_users()
     return jsonify({"ok": True})
 
-# --- CRITICAL FIX: BLOCKING STARTUP ---
-# This ensures databases are loaded before Flask starts, so users are not forgotten.
-import threading
-
 def start_telegram_client():
-    """Run Telegram client in background thread to load DB."""
     try:
-        print("Starting Telegram Client in background...")
+        print("Starting Telegram Client...")
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         loop.run_until_complete(client.start())
         print("Telegram connected. Loading databases...")
         load_users(); load_payments(); load_settings(); load_codes(); load_rewards(); load_tickets()
         print("✅ Databases loaded successfully.")
-        loop.run_forever()  # Keep loop alive for future async calls
+        loop.run_forever()
     except Exception as e:
         print(f"❌ Telegram startup error: {e}")
 
 if __name__ == "__main__":
-    # 1. Start Telegram in background thread (non-blocking)
+    # Start Telegram in background thread (non-blocking)
     telegram_thread = threading.Thread(target=start_telegram_client, daemon=True)
     telegram_thread.start()
     
-    # 2. Start Flask immediately so Render detects the port
+    # Start Flask immediately so Render detects the port
     port = int(os.environ.get("PORT", 5000))
     print(f"Starting Flask on port {port}...")
     app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
