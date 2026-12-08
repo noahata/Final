@@ -233,6 +233,45 @@ def require_admin(f):
         if request.headers.get("X-Admin-Key") != ADMIN_KEY: return jsonify({"error": "unauthorized"}), 401
         return f(*args, **kwargs)
     return wrapper
+# ---------------------------------------------------------
+# ACCOUNT DELETION PAGE (For Google Play Data Safety)
+# ---------------------------------------------------------
+@app.route("/delete-account")
+def delete_account_page():
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+    <title>Delete Account - D² offline AI</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <style>
+      body { font-family: system-ui, sans-serif; line-height: 1.6; padding: 20px; max-width: 800px; margin: auto; background: #09090B; color: #E2E8F0; }
+      h1, h2 { color: #3B82F6; }
+      a { color: #3B82F6; }
+    </style>
+    </head>
+    <body>
+      <h1>Account Deletion Request</h1>
+      <p><b>App Name:</b> D² offline AI</p>
+      <p><b>Developer:</b> Vicco Matthias Exner</p>
+
+      <h2>How to Request Deletion</h2>
+      <p>To request the deletion of your account and all associated data, please follow these steps:</p>
+      <ol>
+        <li>Send an email to <b>hiabhiyu@gmail.com</b>.</li>
+        <li>Use the subject line: <b>Account Deletion Request</b>.</li>
+        <li>In the body of the email, include the <b>phone number</b> you used to register for the D² offline AI app.</li>
+      </ol>
+
+      <h2>Data Deletion & Retention</h2>
+      <p><b>What is deleted:</b> Your phone number, name, device ID, and account data will be permanently removed from our servers.</p>
+      <p><b>What is retained:</b> We may retain transaction records for legal and tax purposes as required by law.</p>
+
+      <h2>Processing Time</h2>
+      <p>All deletion requests are processed within 7 business days. You will receive a confirmation email once your account has been deleted.</p>
+    </body>
+    </html>
+    """
 
 @app.route("/privacy")
 def privacy_policy():
