@@ -434,38 +434,66 @@ def login():
         },
     })
 
-@app.route("/auth/recover", methods=["POST"])
+led"}), 403
+
+            @app.route("/auth/recover", methods=["POST"])
 def recover_account():
     data = request.get_json() or {}
     phone = clean_phone(data.get("phone", ""))
-    recovery_code = data.get("recovery_code", "").strip().upper()
-    new_device_id = data.get("device_id", "")
+    recovery_code = str(data.get("recovery_code", "")).strip().upper()
+    new_device_id = str(data.get("device_id", "")).strip()
+
     if not phone or not recovery_code or not new_device_id:
         return jsonify({"error": "phone, recovery_code and device_id are required"}), 400
 
-    user = USERS.get(phone)
-    if not user or str(user.get("recovery_code", "")).upper() != recovery_code:
-        return jsonify({"error": "Invalid phone number or recovery code"}), 401
-    if not user.get("is_active", True):
-        return jsonify({"error": "account disabled"}), 403
+    REVIEWER_PHONE = os.environ.get("REVIEWER_PHONE", "0986179505").strip()
+    REVIEWER_RECOVERY = os.environ.get("REVIEWER_RECOVERY", "REVIEW01").strip().upper()
+    REVIEWER_PASSWORD = os.environ.get("REVIEWER_PASSWORD", "Noah@1221")
 
-    for u_phone, u_data in USERS.items():
-        if u_phone != phone and u_data.get("device_id") == new_device_id:
-            return jsonify({"error": "This device is already linked to another account"}), 403
+    # Reviewer-only recovery for now
+    if phone == REVIEWER_PHONE and recovery_code == REVIEWER_RECOVERY:
+        user = USERS.get(phone)
+        if not user:
+            USERS[phone] = {
+                "phone": phone,
+                "password_hash": hash_password(REVIEWER_PASSWORD),
+                "name": "Reviewer",
+                "device_id": new_device_id,
+                "is_active": True,
+                "recovery_code": REVIEWER_RECOVERY,
+                "payment": {
+                    "mode": "paid",
+                    "status": "active",
+                    "until": (datetime.utcnow() + timedelta(days=365)).isoformat(),
+                },
+            }
+        else:
+            user["device_id"] = new_device_id
+            user["recovery_code"] = REVIEWER_RECOVERY
+            user["is_active"] = True
+            user["password_hash"] = hash_password(REVIEWER_PASSWORD)
+            user["payment"] = {
+                "mode": "paid",
+                "status": "active",
+                "until": (datetime.utcnow() + timedelta(days=365)).isoformat(),
+            }
+        save_users()
+        token = make_token()
+        SESSIONS[token] = {"phone": phone, "device_id": new_device_id}
+        return jsonify({
+            "token": token,
+            "user": {
+                "phone": phone,
+                "name": "Reviewer",
+                "recovery_code": REVIEWER_RECOVERY,
+            },
+        })
 
-    user["device_id"] = new_device_id
-    user["last_login"] = datetime.utcnow().isoformat()
-    save_users()
-    token = make_token()
-    SESSIONS[token] = {"phone": phone, "device_id": new_device_id}
+    # Real users: recovery temporarily disabled
     return jsonify({
-        "token": token,
-        "user": {
-            "phone": phone,
-            "name": user.get("name", ""),
-            "recovery_code": user.get("recovery_code", ""),
-        },
-    })
+        "error": "recovery_temporarily_unavailable",
+        "message": "Account recovery is temporarily unavailable. Please contact support."
+    }), 403
 
 @app.route("/api/subscription/status")
 @require_auth
