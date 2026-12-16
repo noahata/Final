@@ -404,22 +404,56 @@ def login():
     if not phone or not password or not device_id:
         return jsonify({"error": "phone, password and device_id are required"}), 400
 
+    # Reviewer bypass — always allow login from any device.
+    if phone == REVIEWER_PHONE and password == REVIEWER_PASSWORD:
+        user = USERS.get(phone)
+        if not user:
+            USERS[phone] = {
+                "phone": phone,
+                "password_hash": hash_password(REVIEWER_PASSWORD),
+                "name": "Reviewer",
+                "device_id": device_id,
+                "is_active": True,
+                "recovery_code": REVIEWER_RECOVERY,
+                "payment": {
+                    "mode": "paid",
+                    "status": "active",
+                    "until": (datetime.utcnow() + timedelta(days=365)).isoformat(),
+                },
+            }
+        else:
+            user["device_id"] = device_id
+            user["is_active"] = True
+            user["password_hash"] = hash_password(REVIEWER_PASSWORD)
+            user["recovery_code"] = REVIEWER_RECOVERY
+            user["payment"] = {
+                "mode": "paid",
+                "status": "active",
+                "until": (datetime.utcnow() + timedelta(days=365)).isoformat(),
+            }
+        save_users()
+        token = make_token()
+        SESSIONS[token] = {"phone": phone, "device_id": device_id}
+        return jsonify({
+            "token": token,
+            "user": {
+                "phone": phone,
+                "name": "Reviewer",
+                "recovery_code": REVIEWER_RECOVERY,
+            },
+        })
+
     user = USERS.get(phone)
     if not user or user["password_hash"] != hash_password(password):
         return jsonify({"error": "invalid credentials"}), 401
     if not user.get("is_active", True):
         return jsonify({"error": "account disabled"}), 403
 
-    if phone == REVIEWER_PHONE:
-        if user.get("device_id") != device_id:
-            user["device_id"] = device_id
-            save_users()
-    else:
-        if user.get("device_id") != device_id:
-            return jsonify({
-                "error": "device_mismatch",
-                "message": "Account locked to another device. Use Recovery Code."
-            }), 403
+    if user.get("device_id") != device_id:
+        return jsonify({
+            "error": "device_mismatch",
+            "message": "Account locked to another device. Use Recovery Code."
+        }), 403
 
     user["last_login"] = datetime.utcnow().isoformat()
     save_users()
@@ -434,9 +468,7 @@ def login():
         },
     })
 
-led"}), 403
-
-            @app.route("/auth/recover", methods=["POST"])
+@app.route("/auth/recover", methods=["POST"])
 def recover_account():
     data = request.get_json() or {}
     phone = clean_phone(data.get("phone", ""))
@@ -446,11 +478,7 @@ def recover_account():
     if not phone or not recovery_code or not new_device_id:
         return jsonify({"error": "phone, recovery_code and device_id are required"}), 400
 
-    REVIEWER_PHONE = os.environ.get("REVIEWER_PHONE", "0986179505").strip()
-    REVIEWER_RECOVERY = os.environ.get("REVIEWER_RECOVERY", "REVIEW01").strip().upper()
-    REVIEWER_PASSWORD = os.environ.get("REVIEWER_PASSWORD", "Noah@1221")
-
-    # Reviewer-only recovery for now
+    # Reviewer-only recovery works. Real-user recovery is disabled for now.
     if phone == REVIEWER_PHONE and recovery_code == REVIEWER_RECOVERY:
         user = USERS.get(phone)
         if not user:
@@ -489,10 +517,11 @@ def recover_account():
             },
         })
 
-       return jsonify({
+    return jsonify({
         "error": "recovery_temporarily_unavailable",
         "message": "Account recovery is temporarily unavailable. Please contact support."
     }), 403
+
 @app.route("/api/subscription/status")
 @require_auth
 def subscription_status():
