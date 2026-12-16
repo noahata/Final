@@ -24,8 +24,7 @@ ADMIN_KEY        = os.environ["ADMIN_KEY"]
 CHAPA_SECRET_KEY = os.environ.get("CHAPA_SECRET_KEY")
 CHAPA_WEBHOOK_SECRET = os.environ.get("CHAPA_WEBHOOK_SECRET")
 
-# Google Play reviewer account — bypass device lock so reviewers can log in
-# from any device and the Recover Account screen works.
+# Google Play reviewer account — bypass device lock.
 REVIEWER_PHONE = os.environ.get("REVIEWER_PHONE", "0986179505").strip()
 REVIEWER_PASSWORD = os.environ.get("REVIEWER_PASSWORD", "Noah@1221")
 REVIEWER_RECOVERY = os.environ.get("REVIEWER_RECOVERY", "REVIEW01").strip().upper()
