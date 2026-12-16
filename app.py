@@ -9,6 +9,7 @@ import threading
 import re
 from datetime import datetime, timedelta
 from functools import wraps
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from flask import Flask, request, jsonify, render_template_string
 from flask_cors import CORS
 from telethon import TelegramClient
@@ -20,8 +21,14 @@ SESSION          = os.environ["TG_SESSION"]
 CHANNEL          = int(os.environ["TG_CHANNEL"])
 ADMIN_KEY        = os.environ["ADMIN_KEY"]
 
-CHAPA_SECRET_KEY = os.environ.get("CHAPA_SECRET_KEY") 
+CHAPA_SECRET_KEY = os.environ.get("CHAPA_SECRET_KEY")
 CHAPA_WEBHOOK_SECRET = os.environ.get("CHAPA_WEBHOOK_SECRET")
+
+# Google Play reviewer account — bypass device lock so reviewers can log in
+# from any device and the Recover Account screen works.
+REVIEWER_PHONE = os.environ.get("REVIEWER_PHONE", "0986179505").strip()
+REVIEWER_PASSWORD = os.environ.get("REVIEWER_PASSWORD", "Noah@1221")
+REVIEWER_RECOVERY = os.environ.get("REVIEWER_RECOVERY", "REVIEW01").strip().upper()
 
 USERS_MSG_MARKER    = "D2AI_USERS_DB_v1"
 PAYMENTS_MSG_MARKER = "D2AI_PAYMENTS_V1"
@@ -53,18 +60,12 @@ DEFAULT_SETTINGS = {
     "chapa_test_mode": False
 }
 
-# --- TELEGRAM DATABASE ENGINE ---
-# IMPORTANT: Telethon must run on ONE dedicated asyncio event loop.
-# Flask request threads submit work to that loop; they must never create
-# their own event loops for the Telegram client.
-from concurrent.futures import TimeoutError as FutureTimeoutError
-
 TG_LOOP = None
 TG_READY = threading.Event()
 TG_START_LOCK = threading.Lock()
 TG_DB_LOCK = threading.RLock()
 TG_START_ERROR = None
-TG_MESSAGE_LIMIT = 3900  # Leave room below Telegram's 4096-character limit.
+TG_MESSAGE_LIMIT = 3900
 
 DB_MARKERS = {
     "users": USERS_MSG_MARKER,
@@ -91,14 +92,11 @@ DB_DATA = {
     "tickets": TICKETS,
 }
 
-
 def hash_password(pw):
     return hashlib.sha256(pw.encode("utf-8")).hexdigest()
 
-
 def make_token():
     return secrets.token_urlsafe(48)
-
 
 def clean_phone(phone):
     digits = re.sub(r"\D", "", str(phone or ""))
@@ -107,7 +105,6 @@ def clean_phone(phone):
     if len(digits) == 10 and (digits.startswith("09") or digits.startswith("07")):
         return digits
     return digits
-
 
 def _telegram_call(coro, timeout=45):
     loop = TG_LOOP
@@ -122,12 +119,9 @@ def _telegram_call(coro, timeout=45):
         future.cancel()
         raise RuntimeError("Telegram database request timed out. Please retry.")
 
-
 async def _load_one_from_telegram(kind):
     marker = DB_MARKERS[kind]
     target = DB_DATA[kind]
-    # Search recent channel history. The marker lets us recover message IDs
-    # after every Render restart, so message IDs are not kept only in RAM.
     async for message in client.iter_messages(CHANNEL, limit=1000):
         body = message.message or ""
         if body.startswith(marker + "\n"):
@@ -146,16 +140,13 @@ async def _load_one_from_telegram(kind):
     print(f"[Telegram DB] No existing {kind} record found; it will be created on first save.")
     return False
 
-
 async def _save_one_to_telegram(kind):
     marker = DB_MARKERS[kind]
-    # Serialize while holding TG_DB_LOCK in the calling thread.
     payload = marker + "\n" + json.dumps(DB_DATA[kind], ensure_ascii=False, separators=(",", ":"))
     if len(payload) > TG_MESSAGE_LIMIT:
         raise RuntimeError(
             f"Telegram database '{kind}' is too large for one Telegram message "
-            f"({len(payload)} characters). This simple message-based storage has a size limit; "
-            "archive old records or move to a database when possible."
+            f"({len(payload)} characters). Archive old records or move to a database when possible."
         )
 
     message_id = DB_IDS[kind]
@@ -165,7 +156,6 @@ async def _save_one_to_telegram(kind):
             print(f"[Telegram DB] Saved {kind} (edited message {message_id})")
             return message_id
         except Exception as exc:
-            # If an admin deleted the saved message, recreate it below.
             print(f"[Telegram DB] Could not edit {kind} message {message_id}: {exc}. Creating a new one.")
             DB_IDS[kind] = None
 
@@ -174,21 +164,17 @@ async def _save_one_to_telegram(kind):
     try:
         await client.pin_message(CHANNEL, message.id, notify=False)
     except Exception as exc:
-        # Pinning is optional; successful message storage is what matters.
         print(f"[Telegram DB] Could not pin {kind} message: {exc}")
     print(f"[Telegram DB] Created {kind} (message {message.id})")
     return message.id
 
-
 def save_to_tg(marker, data, kind):
-    # Keep the original function signature so the rest of the app stays compatible.
     with TG_DB_LOCK:
         if not TG_READY.is_set():
             raise RuntimeError("Telegram database is still starting. Please retry in a few seconds.")
         if marker != DB_MARKERS.get(kind) or data is not DB_DATA.get(kind):
             raise RuntimeError("Invalid Telegram database save target.")
         return _telegram_call(_save_one_to_telegram(kind))
-
 
 def load_from_tg(marker, dict_to_fill, kind):
     with TG_DB_LOCK:
@@ -198,14 +184,12 @@ def load_from_tg(marker, dict_to_fill, kind):
             raise RuntimeError("Invalid Telegram database load target.")
         return _telegram_call(_load_one_from_telegram(kind))
 
-
 def save_users(): return save_to_tg(USERS_MSG_MARKER, USERS, "users")
 def save_payments(): return save_to_tg(PAYMENTS_MSG_MARKER, PAYMENTS, "payments")
 def save_settings(): return save_to_tg(SETTINGS_MSG_MARKER, SETTINGS, "settings")
 def save_codes(): return save_to_tg(CODES_MSG_MARKER, CODES, "codes")
 def save_rewards(): return save_to_tg(REWARDS_MSG_MARKER, REWARDS, "rewards")
 def save_tickets(): return save_to_tg(TICKETS_MSG_MARKER, TICKETS, "tickets")
-
 
 def load_users(): return load_from_tg(USERS_MSG_MARKER, USERS, "users")
 def load_payments(): return load_from_tg(PAYMENTS_MSG_MARKER, PAYMENTS, "payments")
@@ -233,9 +217,7 @@ def require_admin(f):
         if request.headers.get("X-Admin-Key") != ADMIN_KEY: return jsonify({"error": "unauthorized"}), 401
         return f(*args, **kwargs)
     return wrapper
-# ---------------------------------------------------------
-# ACCOUNT DELETION PAGE (For Google Play Data Safety)
-# ---------------------------------------------------------
+
 @app.route("/delete-account")
 def delete_account_page():
     return """
@@ -308,9 +290,7 @@ def privacy_policy():
     </body>
     </html>
     """
-    # ---------------------------------------------------------
-# 1. MAIN DOMAIN (For Google Play Review)
-# ---------------------------------------------------------
+
 @app.route("/")
 def google_privacy_policy():
     return """
@@ -347,9 +327,13 @@ def google_privacy_policy():
     </html>
     """
 
-# ---------------------------------------------------------
-# 2. /privacy ROUTE (For your app users)
-# ---------------------------------------------------------
+@app.route("/api/support")
+def get_support():
+    return jsonify({
+        "telegram": "https://t.me/D_squre_Ai",
+        "payment_phone": "0952350836",
+        "payment_name": "Noah"
+    })
 
 @app.route("/api/support/submit", methods=["POST"])
 @require_auth
@@ -372,44 +356,127 @@ def get_user_tickets():
 @app.route("/auth/register", methods=["POST"])
 def register():
     data = request.get_json() or {}
-    phone, password, name, device_id = clean_phone(data.get("phone", "")), data.get("password", ""), data.get("name", "").strip(), data.get("device_id", "")
-    if not phone or not password or not device_id: return jsonify({"error": "missing fields"}), 400
-    if phone in USERS: return jsonify({"error": "phone registered"}), 409
-    for u_phone, u_data in USERS.items():
-        if u_data.get("device_id") == device_id: return jsonify({"error": "device already linked"}), 403
+    phone = clean_phone(data.get("phone", ""))
+    password = data.get("password", "")
+    name = data.get("name", "").strip()
+    device_id = data.get("device_id", "")
+    if not phone or not password or not device_id:
+        return jsonify({"error": "phone, password and device_id are required"}), 400
+    if phone in USERS:
+        return jsonify({"error": "phone already registered"}), 409
+
+    if phone != REVIEWER_PHONE:
+        for u_phone, u_data in USERS.items():
+            if u_data.get("device_id") == device_id:
+                return jsonify({"error": "This device is already linked to another account"}), 403
+
     trial_days = SETTINGS.get("default_trial_days", 14)
     USERS[phone] = {
-        "phone": phone, "password_hash": hash_password(password), "name": name,
-        "device_id": device_id, "is_active": True, "recovery_code": secrets.token_hex(4).upper(),
-        "payment": {"mode": "trial", "status": "trial", "until": (datetime.utcnow() + timedelta(days=trial_days)).isoformat()},
+        "phone": phone,
+        "password_hash": hash_password(password),
+        "name": name,
+        "device_id": device_id,
+        "is_active": True,
+        "recovery_code": secrets.token_hex(4).upper(),
+        "payment": {
+            "mode": "trial",
+            "status": "trial",
+            "until": (datetime.utcnow() + timedelta(days=trial_days)).isoformat(),
+        },
     }
     save_users()
     token = make_token()
     SESSIONS[token] = {"phone": phone}
-    return jsonify({"token": token})
+    return jsonify({
+        "token": token,
+        "user": {
+            "phone": phone,
+            "name": name,
+            "recovery_code": USERS[phone]["recovery_code"],
+        },
+    })
 
 @app.route("/auth/login", methods=["POST"])
 def login():
     data = request.get_json() or {}
-    phone, password, device_id = clean_phone(data.get("phone", "")), data.get("password", ""), data.get("device_id", "")
+    phone = clean_phone(data.get("phone", ""))
+    password = data.get("password", "")
+    device_id = data.get("device_id", "")
+    if not phone or not password or not device_id:
+        return jsonify({"error": "phone, password and device_id are required"}), 400
+
     user = USERS.get(phone)
-    if not user or user["password_hash"] != hash_password(password): return jsonify({"error": "invalid credentials"}), 401
-    if user.get("device_id") != device_id: return jsonify({"error": "device_mismatch"}), 403
+    if not user or user["password_hash"] != hash_password(password):
+        return jsonify({"error": "invalid credentials"}), 401
+    if not user.get("is_active", True):
+        return jsonify({"error": "account disabled"}), 403
+
+    if phone == REVIEWER_PHONE:
+        if user.get("device_id") != device_id:
+            user["device_id"] = device_id
+            save_users()
+    else:
+        if user.get("device_id") != device_id:
+            return jsonify({
+                "error": "device_mismatch",
+                "message": "Account locked to another device. Use Recovery Code."
+            }), 403
+
+    user["last_login"] = datetime.utcnow().isoformat()
+    save_users()
     token = make_token()
-    SESSIONS[token] = {"phone": phone}
-    return jsonify({"token": token})
+    SESSIONS[token] = {"phone": phone, "device_id": device_id}
+    return jsonify({
+        "token": token,
+        "user": {
+            "phone": phone,
+            "name": user.get("name", ""),
+            "recovery_code": user.get("recovery_code", ""),
+        },
+    })
+
+@app.route("/auth/recover", methods=["POST"])
+def recover_account():
+    data = request.get_json() or {}
+    phone = clean_phone(data.get("phone", ""))
+    recovery_code = data.get("recovery_code", "").strip().upper()
+    new_device_id = data.get("device_id", "")
+    if not phone or not recovery_code or not new_device_id:
+        return jsonify({"error": "phone, recovery_code and device_id are required"}), 400
+
+    user = USERS.get(phone)
+    if not user or str(user.get("recovery_code", "")).upper() != recovery_code:
+        return jsonify({"error": "Invalid phone number or recovery code"}), 401
+    if not user.get("is_active", True):
+        return jsonify({"error": "account disabled"}), 403
+
+    for u_phone, u_data in USERS.items():
+        if u_phone != phone and u_data.get("device_id") == new_device_id:
+            return jsonify({"error": "This device is already linked to another account"}), 403
+
+    user["device_id"] = new_device_id
+    user["last_login"] = datetime.utcnow().isoformat()
+    save_users()
+    token = make_token()
+    SESSIONS[token] = {"phone": phone, "device_id": new_device_id}
+    return jsonify({
+        "token": token,
+        "user": {
+            "phone": phone,
+            "name": user.get("name", ""),
+            "recovery_code": user.get("recovery_code", ""),
+        },
+    })
 
 @app.route("/api/subscription/status")
 @require_auth
 def subscription_status():
     pay = request.user.get("payment", {})
     mode = pay.get("mode", "free")
-    
     until_str = pay.get("until")
     is_valid = False
     days_left = 0
     until_date = None
-    
     if until_str:
         try:
             until = datetime.fromisoformat(until_str)
@@ -418,22 +485,28 @@ def subscription_status():
                 is_valid = True
                 days_left = (until - now).days
                 until_date = until_str
-        except: pass
-    
+        except Exception:
+            pass
+
     if mode == "paid" and is_valid:
         state = {"status": "paid", "locked": False, "days_left": days_left, "until": until_date}
     elif mode == "trial" and is_valid:
         state = {"status": "trial", "locked": False, "days_left": days_left, "until": until_date}
     else:
         state = {"status": "expired", "locked": True, "days_left": 0, "until": until_date}
-        
-    return jsonify({"subscription": state, "recovery_code": request.user.get("recovery_code", "N/A"), "name": request.user.get("name", "")})
+
+    return jsonify({
+        "subscription": state,
+        "recovery_code": request.user.get("recovery_code", "N/A"),
+        "name": request.user.get("name", "")
+    })
 
 @app.route("/api/subscription/redeem", methods=["POST"])
 @require_auth
 def redeem_code():
     code = (request.get_json() or {}).get("code", "").strip().upper()
-    if code not in CODES or CODES[code].get("used"): return jsonify({"error": "Invalid or used code"}), 400
+    if code not in CODES or CODES[code].get("used"):
+        return jsonify({"error": "Invalid or used code"}), 400
     days = CODES[code]["days"]
     pay = request.user.setdefault("payment", {})
     base = datetime.utcnow()
@@ -441,19 +514,29 @@ def redeem_code():
         try:
             prev = datetime.fromisoformat(pay["until"])
             if prev > base: base = prev
-        except: pass
+        except Exception:
+            pass
     pay.update({"mode": "paid", "status": "active", "until": (base + timedelta(days=days)).isoformat()})
-    CODES[code]["used"] = True; CODES[code]["used_by"] = request.phone; CODES[code]["used_at"] = datetime.utcnow().isoformat()
-    save_users(); save_codes()
+    CODES[code]["used"] = True
+    CODES[code]["used_by"] = request.phone
+    CODES[code]["used_at"] = datetime.utcnow().isoformat()
+    save_users()
+    save_codes()
     return jsonify({"message": f"Successfully activated {days} days!"})
 
 @app.route("/api/reward", methods=["POST"])
 @require_auth
 def submit_reward():
     proof = (request.get_json() or {}).get("proof", "").strip()
-    if not proof: return jsonify({"error": "Please provide a valid link"}), 400
+    if not proof:
+        return jsonify({"error": "Please provide a valid link"}), 400
     reward_id = f"RWD-{secrets.token_hex(3).upper()}"
-    REWARDS[reward_id] = {"phone": request.phone, "proof": proof, "status": "pending", "date": datetime.utcnow().isoformat()}
+    REWARDS[reward_id] = {
+        "phone": request.phone,
+        "proof": proof,
+        "status": "pending",
+        "date": datetime.utcnow().isoformat()
+    }
     save_rewards()
     return jsonify({"message": "Reward submitted! Admin will review it shortly."})
 
@@ -464,13 +547,17 @@ def init_payment():
     amount, days = data.get("amount", 99), data.get("days", 30)
     tx_ref = f"D2AI-{request.phone}-{int(datetime.utcnow().timestamp())}"
     headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}", "Content-Type": "application/json"}
-    
     phone_digits = ''.join(filter(str.isdigit, request.phone))
-    chapa_phone = phone_digits[-9:] if len(phone_digits) > 9 else phone_digits 
-    
+    chapa_phone = phone_digits[-9:] if len(phone_digits) > 9 else phone_digits
+
     payload = {
-        "amount": str(amount), "currency": "ETB", "email": "hiabhiyu@gmail.com", 
-        "first_name": "User", "last_name": "AI", "phone_number": chapa_phone, "tx_ref": tx_ref,
+        "amount": str(amount),
+        "currency": "ETB",
+        "email": "hiabhiyu@gmail.com",
+        "first_name": "User",
+        "last_name": "AI",
+        "phone_number": chapa_phone,
+        "tx_ref": tx_ref,
         "callback_url": "https://final-k4m9.onrender.com/api/payment/webhook",
         "return_url": "https://final-k4m9.onrender.com/api/subscription/status",
         "customization": {"title": "D2 AI Premium", "description": f"{days} Days"}
@@ -479,24 +566,32 @@ def init_payment():
         res = requests.post("https://api.chapa.co/v1/transaction/initialize", json=payload, headers=headers)
         res_data = res.json()
         if res_data.get("status") == "success":
-            PAYMENTS[tx_ref] = {"phone": request.phone, "amount": amount, "days": days, "status": "pending", "date": datetime.utcnow().isoformat()}
+            PAYMENTS[tx_ref] = {
+                "phone": request.phone,
+                "amount": amount,
+                "days": days,
+                "status": "pending",
+                "date": datetime.utcnow().isoformat()
+            }
             save_payments()
             return jsonify({"checkout_url": res_data["data"]["checkout_url"]})
         error_msg = str(res_data.get("message", "Failed to initialize payment"))
         print(f"❌ Chapa Init Error: {error_msg}")
         return jsonify({"error": error_msg}), 400
-    except Exception as e: 
+    except Exception as e:
         print(f"❌ Network Error: {str(e)}")
         return jsonify({"error": "Network error connecting to Chapa"}), 500
 
 @app.route("/api/payment/webhook", methods=["POST"])
 def chapa_webhook():
     signature = request.headers.get("x-chapa-signature")
-    if not signature: return jsonify({"error": "No signature"}), 400
+    if not signature:
+        return jsonify({"error": "No signature"}), 400
     if not CHAPA_WEBHOOK_SECRET:
         return jsonify({"error": "Webhook secret is not configured"}), 500
     expected_hash = hmac.new(CHAPA_WEBHOOK_SECRET.encode("utf-8"), request.data, hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected_hash, signature): return jsonify({"error": "Invalid signature"}), 401
+    if not hmac.compare_digest(expected_hash, signature):
+        return jsonify({"error": "Invalid signature"}), 401
     data = request.get_json()
     if data.get("status") == "success":
         tx_ref = data.get("tx_ref")
@@ -511,7 +606,8 @@ def chapa_webhook():
                     try:
                         prev = datetime.fromisoformat(pay["until"])
                         if prev > base: base = prev
-                    except: pass
+                    except Exception:
+                        pass
                 pay.update({"mode": "paid", "status": "active", "until": (base + timedelta(days=days)).isoformat()})
                 PAYMENTS[tx_ref]["status"] = "completed"
                 PAYMENTS[tx_ref]["completed_date"] = datetime.utcnow().isoformat()
@@ -519,7 +615,6 @@ def chapa_webhook():
                 save_payments()
     return jsonify({"status": "ok"}), 200
 
-# --- ADMIN PANEL ---
 ADMIN_HTML = """
 <!DOCTYPE html>
 <html>
@@ -820,10 +915,13 @@ def admin_approve_reward(reward_id):
         try:
             prev = datetime.fromisoformat(pay["until"])
             if prev > base: base = prev
-        except: pass
+        except Exception:
+            pass
     pay.update({"mode": "paid", "status": "active", "until": (base + timedelta(days=30)).isoformat()})
-    REWARDS[reward_id]["status"] = "approved"; REWARDS[reward_id]["approved_at"] = datetime.utcnow().isoformat()
-    save_users(); save_rewards()
+    REWARDS[reward_id]["status"] = "approved"
+    REWARDS[reward_id]["approved_at"] = datetime.utcnow().isoformat()
+    save_users()
+    save_rewards()
     return jsonify({"ok": True})
 
 @app.route("/admin/reward/<reward_id>/reject", methods=["POST"])
@@ -856,7 +954,8 @@ def admin_add_days(phone):
         try:
             prev = datetime.fromisoformat(pay["until"])
             if prev > base: base = prev
-        except: pass
+        except Exception:
+            pass
     pay.update({"mode": "paid", "status": "active", "until": (base + timedelta(days=days)).isoformat()})
     save_users()
     return jsonify({"ok": True})
@@ -870,7 +969,6 @@ def admin_toggle_ban(phone):
     save_users()
     return jsonify({"ok": True})
 
-# --- TELEGRAM STARTUP ---
 async def _telegram_startup():
     await client.start()
     print("[Telegram DB] Telegram connected. Loading database records...")
@@ -879,8 +977,55 @@ async def _telegram_startup():
     if not SETTINGS:
         SETTINGS.update(DEFAULT_SETTINGS)
         await _save_one_to_telegram("settings")
-    print("[Telegram DB] All database collections loaded. Service is ready.")
 
+    if REVIEWER_PHONE:
+        changed = False
+        user = USERS.get(REVIEWER_PHONE)
+        if not user:
+            USERS[REVIEWER_PHONE] = {
+                "phone": REVIEWER_PHONE,
+                "password_hash": hash_password(REVIEWER_PASSWORD),
+                "name": "Reviewer",
+                "device_id": "reviewer-device",
+                "is_active": True,
+                "recovery_code": REVIEWER_RECOVERY,
+                "payment": {
+                    "mode": "paid",
+                    "status": "active",
+                    "until": (datetime.utcnow() + timedelta(days=365)).isoformat(),
+                },
+            }
+            changed = True
+        else:
+            if not user.get("is_active", True):
+                user["is_active"] = True
+                changed = True
+            if user.get("password_hash") != hash_password(REVIEWER_PASSWORD):
+                user["password_hash"] = hash_password(REVIEWER_PASSWORD)
+                changed = True
+            if str(user.get("recovery_code", "")).upper() != REVIEWER_RECOVERY:
+                user["recovery_code"] = REVIEWER_RECOVERY
+                changed = True
+            pay = user.setdefault("payment", {})
+            until_str = pay.get("until")
+            active = False
+            if until_str:
+                try:
+                    active = datetime.fromisoformat(until_str) > datetime.utcnow()
+                except Exception:
+                    active = False
+            if not active or pay.get("mode") != "paid":
+                pay.update({
+                    "mode": "paid",
+                    "status": "active",
+                    "until": (datetime.utcnow() + timedelta(days=365)).isoformat(),
+                })
+                changed = True
+        if changed:
+            await _save_one_to_telegram("users")
+            print("[Telegram DB] Reviewer account ensured and active.")
+
+    print("[Telegram DB] All database collections loaded. Service is ready.")
 
 def start_telegram_client():
     global TG_LOOP, TG_START_ERROR
@@ -903,7 +1048,6 @@ def start_telegram_client():
             pass
         loop.close()
 
-
 def start_telegram_background():
     with TG_START_LOCK:
         thread = getattr(start_telegram_background, "thread", None)
@@ -913,18 +1057,15 @@ def start_telegram_background():
         start_telegram_background.thread = thread
         thread.start()
 
-
 @app.get("/health")
 def health():
     if TG_READY.is_set():
         return jsonify({"status": "ok", "telegram_database": "connected"}), 200
     return jsonify({"status": "starting", "telegram_database": "not_ready", "error": TG_START_ERROR}), 503
 
-
 @app.before_request
 def require_database_ready():
-    # Let the health endpoint and privacy policy load while Telegram connects.
-    if request.path in ("/health", "/privacy"):
+    if request.path in ("/health", "/privacy", "/delete-account", "/"):
         return None
     if not TG_READY.is_set():
         return jsonify({
@@ -932,12 +1073,9 @@ def require_database_ready():
             "message": "Telegram database is connecting. Please retry shortly.",
             "detail": TG_START_ERROR,
         }), 503
-    # Serialize all API/admin requests that read or mutate the in-memory
-    # collections. The RLock also allows save_*() to lock again in this thread.
     TG_DB_LOCK.acquire()
     request.environ["_d2_tg_db_lock_acquired"] = True
     return None
-
 
 @app.after_request
 def release_database_lock(response):
@@ -945,9 +1083,6 @@ def release_database_lock(response):
         TG_DB_LOCK.release()
     return response
 
-
-# Start at import time too, so this works with Render/Gunicorn as well as
-# `python app.py`. On Render use ONE Gunicorn worker to avoid multiple clients.
 start_telegram_background()
 
 if __name__ == "__main__":
