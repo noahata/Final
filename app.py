@@ -489,12 +489,10 @@ def recover_account():
             },
         })
 
-    # Real users: recovery temporarily disabled
-    return jsonify({
+       return jsonify({
         "error": "recovery_temporarily_unavailable",
         "message": "Account recovery is temporarily unavailable. Please contact support."
     }), 403
-
 @app.route("/api/subscription/status")
 @require_auth
 def subscription_status():
